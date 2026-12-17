@@ -1,60 +1,190 @@
-name: Build IPA Unsigned
+name: Build MISACHEAT · IPA Main
 
-on:
+"on":
   push:
-    branches: [ "main" ] # Sẽ tự động chạy khi có code mới push lên nhánh main
-  workflow_dispatch:     # Cho phép bạn bấm nút "Run workflow" thủ công trên GitHub
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Chọn máy macOS để build IPA
+        required: true
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15
+          - macos-26-intel
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: macos-latest # Sử dụng máy ảo MacOS của GitHub
+    name: "Giao diện iOS · ${{ inputs.macos || 'macos-latest' }}"
+    runs-on: ${{ inputs.macos || 'macos-latest' }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      # 1. Cài đặt XcodeGen (Đã thêm cấu hình chống treo Homebrew)
-      - name: Install XcodeGen
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-          HOMEBREW_NO_REQUIRE_TAP_TRUST: 1
-          NONINTERACTIVE: 1
-        run: brew install xcodegen -v
-
-      # 2. Tạo file IPAApp.xcodeproj từ project.yml
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      # 3. Biên dịch mã nguồn (Build Unsigned App)
-      - name: Build Unsigned App
-        run: |
-          xcodebuild -project IPAApp.xcodeproj \
-            -scheme IPAApp \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            -derivedDataPath build \
-            build
-
-      # 4. Đóng gói thành file .ipa
-      - name: Package into IPA
-        run: |
-          # Tạo thư mục Payload chuẩn cấu trúc của iOS
-          mkdir -p Payload
-          
-          # Đưa file .app vừa build vào Payload
-          mv build/Build/Products/Release-iphoneos/*.app Payload/
-          
-          # Nén lại thành file .ipa
-          zip -qr IPAApp.ipa Payload
-
-      # 5. Tải file .ipa lên mục Artifacts của GitHub Actions
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v7
         with:
-          name: IPAApp-Unsigned
-          path: IPAApp.ipa
+          persist-credentials: false
+
+      - name: Chuẩn bị giao diện Swift và đăng nhập MISA PANEL
+        env:
+          MISA_PACKAGE_TOKEN: ${{ secrets.MISA_PACKAGE_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import os
+          import plistlib
+          import re
+          import shutil
+
+          src = next((p for p in (Path("IPAApp"), Path("IPA-main/IPAApp"))
+                      if (p / "SceneDelegate.swift").is_file()), None)
+          if src is None:
+              raise SystemExit("::error::Thiếu IPAApp/SceneDelegate.swift. Hãy kiểm tra thư mục mã nguồn.")
+          dst = Path(os.environ["RUNNER_TEMP"]) / "MISACHEAT" / "IPAApp"
+          dst.mkdir(parents=True)
+
+          files = ("AppDelegate", "SceneDelegate", "LoginViewController", "KeyValidator", "ViewController")
+          for name in files:
+              file = src / (name + ".swift")
+              shutil.copyfile(file, dst / file.name)
+          # Chỉ dùng target giao diện độc lập, kiểm tra đủ các tệp của cùng bản cập nhật.
+          page = (dst / "ViewController.swift").read_text(encoding="utf-8-sig")
+          if "func displayLicense(" not in page or "DownloadManager" in page:
+              raise SystemExit("::error::Vui lòng dùng ViewController.swift của bản giao diện MISA PANEL.")
+          tests = src.parent / "Tests" / "KeyValidatorTests.swift"
+          shutil.copyfile(tests, dst.parent / tests.name)
+
+          # Đọc được cả Contents.json UTF-16 trong bộ ảnh gốc.
+          catalog = src / "Assets.xcassets"
+          for folder in ("", "AppIcon.appiconset", "iconapp.imageset",
+                         "freefireth.imageset", "freefiremax.imageset"):
+              source = catalog / folder
+              target = dst / catalog.name / folder
+              target.mkdir(exist_ok=True)
+              contents = json.loads((source / "Contents.json").read_bytes())
+              for image in contents.get("images", []):
+                  filename = image.get("filename")
+                  if not filename:
+                      continue
+                  if Path(filename).name != filename or Path(filename).suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                      raise SystemExit("::error::Tên ảnh không hợp lệ trong " + folder)
+                  shutil.copyfile(source / filename, target / filename)
+              (target / "Contents.json").write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")
+
+          source_info = plistlib.loads((src / "Info.plist").read_bytes())
+          # Giá trị trong Actions Secrets luôn được ưu tiên. Không in token trong log.
+          token = os.environ.get("MISA_PACKAGE_TOKEN", "").strip() or source_info.get("MISAPackageToken", "")
+          if not re.fullmatch(r"[a-f0-9]{32}", token):
+              raise SystemExit("::error::Thiếu hoặc sai MISA_PACKAGE_TOKEN. Dùng Token 32 ký tự ở Quản lý Package.")
+          keep = ("CFBundleDevelopmentRegion", "CFBundleExecutable", "CFBundleInfoDictionaryVersion",
+                  "CFBundleName", "CFBundlePackageType", "CFBundleShortVersionString", "CFBundleVersion",
+                  "LSRequiresIPhoneOS", "UIApplicationSceneManifest", "UILaunchScreen",
+                  "UISupportedInterfaceOrientations", "UISupportedInterfaceOrientations~ipad")
+          info = {k: source_info[k] for k in keep}
+          info["MISAPackageToken"] = token
+          info.update(CFBundleIdentifier="$(PRODUCT_BUNDLE_IDENTIFIER)", CFBundleDisplayName="MISACHEAT",
+                      CFBundleIconName="AppIcon", UIRequiredDeviceCapabilities=["arm64"])
+          (dst / "Info.plist").write_bytes(plistlib.dumps(info, sort_keys=False))
+          print("Đã chuẩn bị 5 tệp Swift và bộ ảnh từ", src)
+          PY
+
+          cd "$RUNNER_TEMP/MISACHEAT"
+          cat > project.yml <<'SPEC'
+          name: IPAApp
+          targets:
+            IPAApp:
+              type: application
+              platform: iOS
+              deploymentTarget: "15.0"
+              sources:
+                - path: IPAApp
+                  excludes: [Info.plist]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.misacheat.preview
+                  PRODUCT_NAME: IPAApp
+                  INFOPLIST_FILE: IPAApp/Info.plist
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+          schemes:
+            IPAApp:
+              build:
+                targets:
+                  IPAApp: all
+          SPEC
+
+      - name: Kiểm thử quy tắc nhập key và phản hồi API ngoại tuyến
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/MISACHEAT"
+          xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
+            -target "$(uname -m)-apple-macosx13.0" \
+            IPAApp/KeyValidator.swift KeyValidatorTests.swift -o key-tests
+          ./key-tests
+
+      - name: Tạo dự án bằng XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          NONINTERACTIVE: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          cd "$RUNNER_TEMP/MISACHEAT"
+          xcodebuild -version
+          plutil -lint IPAApp/Info.plist
+          xcodegen generate --spec project.yml
+          test -s IPAApp.xcodeproj/project.pbxproj
+
+      - name: Biên dịch Release cho iPhone và iPad
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/MISACHEAT"
+          xcodebuild -project IPAApp.xcodeproj -scheme IPAApp \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/MISACHEAT/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Kiểm tra và đóng gói IPA chưa ký
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/MISACHEAT"
+          app="DerivedData/Build/Products/Release-iphoneos/IPAApp.app"
+          plutil -lint "$app/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" = "com.misacheat.preview"
+          python3 - "$app/Info.plist" <<'PYTHON'
+          import plistlib, sys
+          from pathlib import Path
+          built = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          original = plistlib.loads(Path("IPAApp/Info.plist").read_bytes())
+          if built.get("MISAPackageToken") != original["MISAPackageToken"]:
+              raise SystemExit("::error::Cấu hình Package trong app chưa khớp.")
+          PYTHON
+          test -x "$app/IPAApp"
+          test -s "$app/Assets.car"
+          xcrun lipo -archs "$app/IPAApp" | grep -w arm64
+          mkdir Payload
+          ditto --norsrc "$app" Payload/IPAApp.app
+          /usr/bin/zip -qry MISACHEAT-Unsigned.ipa Payload
+          /usr/bin/unzip -tq MISACHEAT-Unsigned.ipa
+          shasum -a 256 MISACHEAT-Unsigned.ipa
+
+      - name: Lưu IPA vào Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/MISACHEAT/MISACHEAT-Unsigned.ipa
+          archive: false
+          if-no-files-found: error
